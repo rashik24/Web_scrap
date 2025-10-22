@@ -1,0 +1,192 @@
+import pandas as pd
+import json
+import re, time, requests
+from bs4 import BeautifulSoup
+from urllib.parse import urlparse, urljoin
+from collections import deque
+from tqdm import tqdm
+
+# ----------------------------
+# Session config
+# ----------------------------
+USER_AGENT     = "Mozilla/5.0 (respectful crawler)"
+TIMEOUT        = (5, 15)
+MAX_DEPTH      = 2            # crawl depth
+MAX_PAGES      = 30           # cap pages
+LINKS_PER_PAGE = 15
+SLEEP_SEC      = 0.3
+
+session = requests.Session()
+session.headers.update({"User-Agent": USER_AGENT})
+
+# ----------------------------
+# Helpers for crawling
+# ----------------------------
+def _host(u):
+    try:
+        return urlparse(u).netloc.lower().lstrip("www.")
+    except Exception:
+        return ""
+
+def same_domain(a, b):
+    return _host(a) == _host(b)
+
+def normalize(base, href):
+    return urljoin(base, href)
+
+def fetch_text_and_soup(url):
+    try:
+        r = session.get(url, timeout=TIMEOUT, allow_redirects=True)
+        r.raise_for_status()
+        try:
+            soup_links = BeautifulSoup(r.text, "lxml")
+        except Exception:
+            soup_links = BeautifulSoup(r.text, "html.parser")
+
+        try:
+            soup_text = BeautifulSoup(r.text, "lxml")
+        except Exception:
+            soup_text = BeautifulSoup(r.text, "html.parser")
+
+        for tag in soup_text(["script","style","nav","footer","header"]):
+            tag.decompose()
+
+        text = soup_text.get_text("\n")
+        text = re.sub(r"[ \t]+\n", "\n", text)
+        text = re.sub(r"\n{3,}", "\n\n", text)
+        return text.strip(), soup_links
+    except Exception:
+        return "", None
+
+KEY_HINTS = ("food","pantry","distribution","grocer","meal","program","services",
+             "assist","hour","schedule","get-help","ministr","outreach","calendar","events")
+BAD_EXT   = (".pdf",".doc",".docx",".xls",".xlsx",".zip",".png",".jpg",".jpeg",".gif",".svg",".webp")
+
+def _link_score(url, anchor_text):
+    u = url.lower()
+    t = (anchor_text or "").lower()
+    score = 0
+    if any(k in u for k in KEY_HINTS): score += 2
+    if any(k in t for k in KEY_HINTS): score += 3
+    return score
+
+def gather_links(base_url, soup, limit=LINKS_PER_PAGE):
+    if not soup: return []
+    seen, scored = set(), []
+    for a in soup.find_all("a", href=True):
+        href = (a["href"] or "").strip()
+        if not href or href.startswith(("mailto:", "tel:", "javascript:", "#")):
+            continue
+        url = normalize(base_url, href)
+        if not same_domain(base_url, url):
+            continue
+        path = urlparse(url).path.lower()
+        if path.endswith(BAD_EXT):
+            continue
+        if url in seen:
+            continue
+        seen.add(url)
+        s = _link_score(url, a.get_text(" ", strip=True))
+        scored.append((s, url))
+    scored.sort(key=lambda x: x[0], reverse=True)
+    return [u for s,u in scored[:limit]]
+
+# ----------------------------
+# Regex filters for narrowing
+# ----------------------------
+NEG_TEXT = re.compile(r"\b(office\s+hours|administrative|worship|sermon|store)\b", re.I)
+FOOD_TEXT = re.compile(r"\b(food\s*pantr(y|ies)?|pantry|food\s*bank|food\s*distribution|meal[s]?)\b", re.I)
+HOURS_LINE = re.compile(r"\b(mon|tue|wed|thu|fri|sat|sun)\b.*\d", re.I)
+
+def narrow_food_context(full_text, max_chars=2000):
+    lines = [ln for ln in full_text.splitlines() if ln.strip()]
+    keep = []
+    for i, ln in enumerate(lines):
+        if NEG_TEXT.search(ln):
+            continue
+        if FOOD_TEXT.search(ln) or HOURS_LINE.search(ln) or "hour" in ln.lower():
+            keep.extend(lines[max(0,i-2):min(len(lines),i+4)])
+    out = "\n".join(keep) if keep else "\n".join(lines[:200])
+    return out[:max_chars]
+
+# ----------------------------
+# Crawl one site → contexts
+# ----------------------------
+def collect_food_pages(start_url, max_depth=MAX_DEPTH, max_pages=MAX_PAGES):
+    seen, q = set(), deque([(0,start_url)])
+    collected, pages = [], 0
+    while q and pages < max_pages:
+        depth, url = q.popleft()
+        if url in seen: continue
+        seen.add(url)
+
+        text, soup = fetch_text_and_soup(url)
+        if text:
+            if FOOD_TEXT.search(text) or HOURS_LINE.search(text) or "hour" in text.lower():
+                ctx = narrow_food_context(text)
+                if ctx:
+                    collected.append({"url": url, "context": ctx})
+        pages += 1
+        if depth < max_depth and soup:
+            for link in gather_links(url, soup):
+                if link not in seen:
+                    q.append((depth+1, link))
+        time.sleep(SLEEP_SEC)
+    return collected
+
+# ----------------------------
+# Prompt template
+# ----------------------------
+PROMPT_TEMPLATE = """You are an information extractor. Use ONLY the provided Context.
+Extract the operating days and times for the food pantry or food distribution.
+
+Return the schedule as a concise plain text summary (no extra text, no JSON).
+Example: "Mondays 4–6:30pm; Wednesdays & Fridays 9–11:30am"
+
+Context:
+{context}
+"""
+
+
+# ----------------------------
+# Build training set
+# ----------------------------
+def build_jsonl_textonly(df, out_path):
+    """
+    Build ShareGPT JSONL with text gold labels (no JSON structure).
+    """
+    out = []
+
+    for _, row in tqdm(df.iterrows(), total=len(df)):
+        url = str(row["Final_Website"]).strip()
+        gold = str(row["Label"]).strip()
+        if not url or url.lower() == "nan" or not gold:
+            continue
+
+        try:
+            collected = collect_food_pages(url)
+            if not collected:
+                continue
+
+            # merge all contexts from the site
+            context = "\n---\n".join(p["context"] for p in collected)
+
+            user_msg = PROMPT_TEMPLATE.format(context=context)
+            asst_msg = gold
+
+            out.append({
+                "conversations": [
+                    {"from": "user", "value": user_msg},
+                    {"from": "assistant", "value": asst_msg}
+                ]
+            })
+        except Exception as e:
+            print(f"❌ {url} failed: {e}")
+
+    with open(out_path, "w", encoding="utf-8") as f:
+        for item in out:
+            f.write(json.dumps(item, ensure_ascii=False) + "\n")
+
+    print(f"✅ Saved {len(out)} examples to {out_path}")
+
+#build_jsonl_textonly(df, "/Users/rsiddiq2/HIL/hours_hil_text_SHFB.jsonl")
